@@ -1,5 +1,6 @@
 """
-Entry point: `python main.py`.
+Entry point: `python main.py [config file]` (default: config.yaml), e.g.
+`python main.py config_multiclass.yaml`.
 
 load config -> load and clean data -> drop duplicate rows (training only) -> features/target
 -> lock the test set -> cross-validate the pipeline on the development set (several metrics,
@@ -9,6 +10,7 @@ and the no-model floor on the same folds
 """
 
 import shutil
+import sys
 import tempfile
 from datetime import datetime
 
@@ -31,7 +33,9 @@ def load_config(path: str = "config.yaml") -> dict:
 
 
 def main():
-    config = load_config()
+    config_path = sys.argv[1] if len(sys.argv) > 1 else "config.yaml"
+    config = load_config(config_path)
+    print(f"Config: {config_path}")
     run = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_type = config["model"]["type"]
 
@@ -41,6 +45,16 @@ def main():
 
     mnar_sources = config["preprocessing"].get("mnar_indicator_sources", [])
     X, y, extras = split_features_target(df_clean, config["data"], mnar_sources)
+
+    # Text labels -> 0, 1, 2, ... in the order given in the config (XGBoost needs integer
+    # classes). Configs without data.class_order (binary COMPAS) keep their target as it is.
+    class_order = config["data"].get("class_order")
+    if class_order:
+        unknown = set(y.unique()) - set(class_order)
+        if unknown:
+            raise ValueError(f"target has values not in data.class_order {class_order}: {sorted(unknown)}")
+        y = y.map({label: i for i, label in enumerate(class_order)})
+    class_names = list(class_order) if class_order else sorted(y.unique())   # names for the reports
 
     # From here on, every decision uses the development set only; the test set stays locked.
     X_dev, X_test, y_dev, y_test, extras_dev, extras_test = split_dev_test(
@@ -71,10 +85,10 @@ def main():
     fold_scores, oof_proba = cross_validate_pipeline(pipeline, X_dev, y_dev, cv, scorers, selection_metric, n_jobs)
     floor, untuned = floor_scores["validation"].mean(), fold_scores["validation"].mean()
 
-    print("\nDefault hyperparameters (config.yaml)")
+    print(f"\nDefault hyperparameters ({config_path})")
     print(f"  {selection_metric}: {untuned:.3f} ± {fold_scores['validation'].std(ddof=1):.3f}   "
           f"train-validation gap: {fold_scores['gap'].mean():+.3f}   no-model floor: {floor:.3f}")
-    report = (f"Hyperparameters from config.yaml: {config['model'].get('params')}\n\n"
+    report = (f"Hyperparameters from {config_path}: {config['model'].get('params')}\n\n"
               + cv_report(fold_scores, metrics, selection_metric, "Cross-validation")
               + f"\n\nNo-model floor (dummy, same folds): {selection_metric} = {floor:.3f}")
     final_scores = fold_scores
@@ -84,7 +98,7 @@ def main():
     if tuning_enabled:
         search_spaces = tuning_config.get("search_spaces") or {}
         if model_type not in search_spaces:
-            raise ValueError(f"tuning is enabled but config.yaml has no tuning.search_spaces for "
+            raise ValueError(f"tuning is enabled but {config_path} has no tuning.search_spaces for "
                              f"'{model_type}'. Add one, or set tuning.enabled: false.")
         search_space = dict(search_spaces[model_type])
         if selection_enabled:
@@ -117,8 +131,12 @@ def main():
     print(f"\nAll metrics ({'tuned model' if tuning_enabled else 'default hyperparameters'}, mean ± std)")
     for name in metrics:
         print(f"  {name:<18s} {final_scores[name].mean():.3f} ± {final_scores[name].std(ddof=1):.3f}")
-    report += "\n\n" + oof_classification_report(y_dev, oof_proba)
-    report += "\n" + fairness_report(y_dev, oof_proba, extras_dev, sensitive_attr=config["data"]["sensitive_attr"])
+    report += "\n\n" + oof_classification_report(y_dev, oof_proba, class_names)
+    report += "\n" + fairness_report(
+        y_dev, oof_proba, extras_dev, sensitive_attr=config["data"]["sensitive_attr"],
+        class_names=class_names, positive_class=config["data"].get("fairness_positive_class"),
+        compare_compas=config["data"]["target"] != "score_text",   # COMPAS's score can't be compared with itself
+    )
 
     pipeline.fit(X_dev, y_dev)
     refit = f"Final model: {model_type} refit on all {len(X_dev)} development rows."

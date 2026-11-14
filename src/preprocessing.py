@@ -122,11 +122,15 @@ _SCALERS = {"none": "passthrough", "standard": StandardScaler, "minmax": MinMaxS
 # on the OTHER internal folds, never on its own label. Without that, a row's own target
 # leaks into its own feature value, and the model learns to trust the encoding more than
 # it deserves. Unseen categories at predict time get the overall target mean.
+# target_type="auto" reads the type from y: 0/1 -> binary (one column per feature, the
+# share of 1s); k classes -> multiclass (one column per feature *per class*, the share of
+# each class). Forcing "binary" on a k-class target raises no error, it silently gives a
+# single meaningless column.
 _ENCODERS = {
     "onehot": lambda seed: OneHotEncoder(handle_unknown="ignore", sparse_output=False),
     "ordinal": lambda seed: OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1),
     "count": lambda seed: CountEncoder(handle_unknown=0, handle_missing=0),
-    "target": lambda seed: TargetEncoder(target_type="binary", cv=StratifiedKFold(5, shuffle=True, random_state=seed)),
+    "target": lambda seed: TargetEncoder(target_type="auto",cv=StratifiedKFold(5, shuffle=True, random_state=seed)),
 }
 
 

@@ -5,8 +5,12 @@ import pandas as pd
 
 
 def save_scores(path: str, row: dict) -> pd.DataFrame:
-    """Appends one run to the CSV at `path` (created if needed) and returns all runs."""
-    runs = pd.read_csv(path, dtype={"run": str}) if os.path.exists(path) else pd.DataFrame()
+    """
+    Appends one run to the CSV at `path` (created if needed; an empty file counts as no runs
+    yet) and returns all runs.
+    """
+    has_runs = os.path.exists(path) and os.path.getsize(path) > 0
+    runs = pd.read_csv(path, dtype={"run": str}) if has_runs else pd.DataFrame()
     runs = pd.concat([runs, pd.DataFrame([row])], ignore_index=True)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     runs.to_csv(path, index=False)

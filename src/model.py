@@ -75,6 +75,11 @@ class VoteSelector(SelectorMixin, BaseEstimator):
     Keeps the features chosen by at least `min_votes` of three models, fitted on the training
     rows only: a random forest and gradient boosting vote for features with above-average
     importance, an L1-penalised logistic regression for features it doesn't shrink to zero.
+
+    With k > 2 classes the L1 voter fits one yes/no model per class (that class vs the rest;
+    liblinear only fits binary models) and a feature counts as used if *any* class's model
+    keeps it: a feature that only separates one class is still useful. The forest's and the
+    booster's importances already sum over all classes. With 2 classes: one model, as before.
     """
 
     def __init__(self, min_votes: int = 2, random_state=None):
@@ -84,10 +89,14 @@ class VoteSelector(SelectorMixin, BaseEstimator):
     def fit(self, X, y):
         forest = RandomForestClassifier(n_estimators=200, min_samples_leaf=20, random_state=self.random_state, n_jobs=-1).fit(X, y)
         booster = GradientBoostingClassifier(random_state=self.random_state).fit(X, y)
-        lasso = LogisticRegression(l1_ratio=1.0, C=0.01, solver="liblinear").fit(X, y)
+        y = np.asarray(y)
+        classes = np.unique(y)
+        targets = [y] if len(classes) == 2 else [(y == c).astype(int) for c in classes]
+        lasso_coefs = np.vstack([LogisticRegression(l1_ratio=1.0, C=0.01, solver="liblinear").fit(X, t).coef_
+                                 for t in targets])        # one row per yes/no model
         self.votes_ = ((forest.feature_importances_ > forest.feature_importances_.mean()).astype(int)
                        + (booster.feature_importances_ > booster.feature_importances_.mean())
-                       + (np.abs(lasso.coef_[0]) > 1e-8))
+                       + (np.abs(lasso_coefs) > 1e-8).any(axis=0))
         self.support_ = self.votes_ >= self.min_votes
         return self
 

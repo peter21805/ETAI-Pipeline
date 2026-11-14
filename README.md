@@ -94,3 +94,61 @@ All models have a lower FPR gap than COMPAS, but African-Americans who did not r
 
 Best Model: Gradient boosting (tuned), 0.726 ± 0.013 ROC AUC (nested CV), no overfitting. The difference to the other boosting models, the forests and even logistic regression is within the noise. 
 
+
+Week 9:
+
+Option B (new kind of target): the pipeline now also predicts COMPAS's own risk category `score_text` (Low / Medium / High), with its own config. Every binary assumption was fixed so that the same code handles 2 and 3 classes; the binary COMPAS run gives exactly the same numbers as before.
+
+## Beyond COMPAS (option B: three classes)
+
+### How to run
+
+```
+python main.py                          # binary COMPAS (config.yaml), unchanged
+python main.py config_multiclass.yaml   # three classes, results in results_multiclass/
+```
+
+`config_multiclass.yaml` differences from `config.yaml`:
+- target `score_text`, with `class_order: ["Low", "Medium", "High"]` (mapped to 0, 1, 2);
+- not features: `decile_score` (the same score as a number, 1–10: it gives the answer away) and `two_year_recid` (measured two years *after* the score was given, so it was not known at that time). `race` is only used for the fairness report, as before;
+- metrics `accuracy`, `balanced_accuracy`, `f1_macro`, `precision_macro`, `recall_macro`, `roc_auc_ovr`; selection metric `roc_auc_ovr`;
+- its own output folder `results_multiclass/`.
+
+### What broke, why, and how I fixed it
+
+| # | Where | What broke | Why | Fix |
+|---|---|---|---|---|
+| 1 | `main.py` | Always read `config.yaml` | The config path was hardcoded | Config file as a command-line argument, default `config.yaml` |
+| 2 | `main.py` | XGBoost crashed: "Invalid classes inferred from unique values of `y`. Expected: [0 1 2], got ['High' 'Low' 'Medium']" | XGBoost needs integer classes; COMPAS's target was already 0/1 | `data.class_order` maps the labels to 0..k-1. Configs without it keep their target unchanged |
+| 3 | `cross_validate_pipeline()`, `nested_cross_validate()` | Out-of-fold probabilities kept only `predict_proba(X)[:, 1]`, i.e. P(Medium). **No error** | One column = "probability of class 1" only makes sense for 2 classes | Keep the whole probability matrix (one column per class) |
+| 4 | `oof_classification_report()` | Threshold 0.5 and a hardcoded 2 × 2 confusion matrix | With 3 classes there is no single threshold | 2 classes: column 1 ≥ 0.5 as before; more: class with the highest probability (argmax). k × k matrix with class names |
+| 5 | `fairness_report()` | FPR defined as `y_true == 0`; comparison with COMPAS's `score_text` when `score_text` is the target itself | "False positive" assumed a yes/no target | FPR for a chosen class (default the last one, High): "not truly High, but predicted High", per group. COMPAS comparison skipped when the target is `score_text` |
+| 6 | Target encoder (`src/preprocessing.py`) | `TargetEncoder(target_type="binary")` gave **one meaningless column per feature, no error** | One mean of the target per category only works for yes/no | `target_type="auto"`: binary for 0/1 (unchanged), one column per class for 3 classes (`sex_0`, `sex_1`, `sex_2`, ...) |
+| 7 | `VoteSelector` (`src/model.py`) | Crash: liblinear does not support 3 classes. Also `lasso.coef_[0]` would only read the Low-vs-rest coefficients | L1 voter written for one yes/no model | One L1 model per class (that class vs the rest); a feature is "used" if **any** class's model keeps it, because a feature that only separates one class is still useful. With 2 classes it is the same single model as before |
+| 8 | `save_scores()` (`src/results.py`) | Crash at the end of every run: `EmptyDataError` | An empty `runs.csv` already existed in the new output folder | An empty file counts as "no runs yet" |
+
+Check: during the fixes and again at the end, I re-ran the binary config (tuning off) and compared it with a run from before the changes: same scores, same confusion matrix, same fairness numbers, same features kept (2 of 10). Only the wording of the fairness subtitle changed.
+
+Data note: in the raw data about 10 rows have a `score_text` that contradicts COMPAS's own rule (e.g. decile 1–2 labelled High, decile 9–10 labelled Low), plus 6 rows with an invalid decile. With `score_text` as the target these are probably wrong labels. I left them in: about 10 of 7,214 rows.
+
+### Results (nested CV, 30 Optuna trials, same folds for every run)
+
+| Run | ROC AUC (OvR) | Accuracy | Macro F1 | Medium recall | FPR "High" African-American / Caucasian |
+|---|---|---|---|---|---|
+| Dummy (always Low) | 0.500 | 0.54 | 0.23 | 0.00 | — |
+| XGBoost, feature selection on | 0.759 ± 0.010 | **0.631 ± 0.007** | 0.522 ± 0.018 | 0.22 | 0.10 / 0.06 |
+| XGBoost, feature selection off | **0.764 ± 0.009** | 0.630 ± 0.004 | 0.525 ± 0.009 | 0.23 | 0.10 / 0.05 |
+| HistGradientBoosting, class_weight balanced | 0.749 ± 0.011 | 0.583 ± 0.012 | 0.542 ± 0.010 | **0.42** | 0.18 / 0.10 |
+| Random forest, class_weight balanced | 0.748 ± 0.014 | 0.591 ± 0.008 | **0.544 ± 0.008** | 0.39 | 0.18 / 0.10 |
+| *Target* | ≥ 0.75 | ≥ 0.63 | ≥ 0.53 | | |
+
+No run reaches all three targets at the same time. The unweighted XGBoost runs reach ROC AUC and accuracy but stay just under 0.53 macro F1 (0.525 at best); the balanced runs reach macro F1 but lose about 4 points of accuracy and fall just under 0.75 ROC AUC. My best overall run is XGBoost without feature selection (2 of 3 targets, best ROC AUC). The gap is a trade-off between the metrics rather than a missing feature: the next step would be moderate class weights (e.g. `class_weight: {1: 1.5, 2: 1.2}`), between no weighting and fully balanced.
+
+Features kept: in all three runs with selection, tuning chose `min_votes = 1`, which keeps 6 of 16: `age`, `juv_fel_count`, `juv_misd_count`, `priors_count`, `age_cat_0`, `age_cat_1`. `sex`, `c_charge_degree` and the missingness flags were dropped. Without selection XGBoost scored +0.005 ROC AUC (better in 4/5 folds), but the corrected paired t-test gives p = 0.25, so the difference is not significant. The optimism check is ~0 for every run.
+
+The fairness numbers follow the same pattern as the binary task: people who are not truly High are predicted High about twice as often if they are African-American, and class weighting (more High predictions) raises both rates.
+
+### Reflection
+
+The hardest assumptions to find were the ones that did not crash: the target encoder with `target_type="binary"` and the `[:, 1]` probabilities ran without any error on three classes and just produced wrong numbers. I only found them by checking how many columns came out. The crashes (XGBoost labels, liblinear) were easy in comparison, because the error pointed straight at the problem. Tuning XGBoost got ROC AUC and accuracy above the targets, and class weights got macro F1 above it, but no single run did all three: reaching them together would need weighting somewhere in between. Medium is the hardest class (recall 0.22 without weights): `score_text` is cut from `decile_score` (Low 1–4, Medium 5–7, High 8–10), so Medium is the middle band whose people look like their neighbours on both sides, and with only 27% of the people an unweighted model gains accuracy by predicting Low instead. Most true Medium people are predicted Low.
+

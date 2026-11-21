@@ -2,6 +2,18 @@
 
 20231714 - Pedro Gomes
 
+## Pipeline progress
+
+| Week | What was added | Best model | Score |
+|---|---|---|---|
+| W2 | Baseline: LR and DT | Logistic regression | accuracy 0.68 |
+| W3 | Cleaning pipeline | Logistic regression | accuracy 0.68 |
+| W4 | Preprocessing + cross-validation | Logistic regression | accuracy 0.67 (CV) |
+| W6 | Ensembles (RF, ORF, AdaBoost), Optuna tuning, nested CV | AdaBoost (tuned) | accuracy 0.682 ± 0.011 (nested CV) |
+| W7–8 | ROC AUC as selection metric, feature selection (VoteSelector), NB, GB, HGB, XGBoost | Gradient boosting (tuned) | ROC AUC 0.726 ± 0.013 (nested CV) |
+| W9 | Option B: 3-class target `score_text`, binary assumptions fixed | XGBoost, no feature selection (3-class) | ROC AUC OvR 0.764 ± 0.009 (nested CV) |
+| W10 | Numeric imputer as a config setting (median / mean / knn / iterative / random_forest); final model saved; `predict.py` | XGBoost (tuned), median imputer | ROC AUC 0.725 ± 0.012 (nested CV) |
+
 Week 2:
 
 LR: LR is not overfitting and the accuracy is 68%.
@@ -152,3 +164,30 @@ The fairness numbers follow the same pattern as the binary task: people who are 
 
 The hardest assumptions to find were the ones that did not crash: the target encoder with `target_type="binary"` and the `[:, 1]` probabilities ran without any error on three classes and just produced wrong numbers. I only found them by checking how many columns came out. The crashes (XGBoost labels, liblinear) were easy in comparison, because the error pointed straight at the problem. Tuning XGBoost got ROC AUC and accuracy above the targets, and class weights got macro F1 above it, but no single run did all three: reaching them together would need weighting somewhere in between. Medium is the hardest class (recall 0.22 without weights): `score_text` is cut from `decile_score` (Low 1–4, Medium 5–7, High 8–10), so Medium is the middle band whose people look like their neighbours on both sides, and with only 27% of the people an unweighted model gains accuracy by predicting Low instead. Most true Medium people are predicted Low.
 
+
+
+Week 10:
+
+Changes: the numeric imputer is now a setting (`preprocessing.imputation.numeric_strategy` in `config.yaml`: `median`, `mean`, `knn`, `iterative` (MICE, one completed dataset) or `random_forest` (missForest idea)), and numeric columns are now scaled first and then imputed, so KNN measures distances on one scale. The imputer is shown in the printout, in `runs.csv` and in the report header. At the end of every run `main.py` saves the final fitted pipeline to `models/model.joblib`, and the new `predict.py` uses it to predict a new CSV without training.
+
+### Missing values
+
+Imputer comparison: XGBoost with the default hyperparameters (tuning off), feature selection on, same 5 folds. Corrected paired t-test of each imputer against median (`corrected_paired_test()`, test/train ratio 1/4):
+
+| Imputer | ROC AUC (CV) | Difference vs median | Folds better than median | p-value |
+|---|---|---|---|---|
+| median | 0.721 ± 0.013 | — | — | — |
+| knn | 0.717 ± 0.013 | -0.004 | 0/5 | 0.06 |
+| iterative (MICE) | 0.721 ± 0.014 | +0.000 | 2/5 | 0.95 |
+| random_forest | 0.721 ± 0.013 | +0.000 | 2/5 | 0.82 |
+
+I keep the median: no imputer is significantly better (MICE and missForest are +0.000, KNN is worse in every fold, p = 0.06), and the median is the simplest and fastest. The model-based imputers cannot help much here because the numeric imputer only sees the five numeric columns, which say little about each other, and `priors_count` (the column with the most gaps) is not predicted well by any of them. The median run gives exactly the same score as week 8 (0.721), so moving the scaler before the imputer did not change the results. With tuning on (30 trials, nested CV), the final XGBoost with the median imputer gets 0.725 ± 0.012 ROC AUC, the same as in week 8.
+
+### Predicting new data
+
+```
+python main.py                                                   # train, evaluate, save models/model.joblib
+python predict.py data/compas_new_people.csv predictions.csv     # predict new people, no training
+```
+
+`predict.py` cleans the new file with the same rules as the training data, but does not drop duplicates, so every input row gets a prediction (20 rows in, 20 rows out, same order). `predictions.csv` has one row per person with `id`, `probability` (probability of reoffending within two years) and `prediction` (1 if the probability is ≥ 0.5, else 0). With the tuned model, 6 of the 20 new people are predicted to reoffend. The messy rows work as expected: the `"?"` in `priors_count` (row 3) and the missing age (row 7) are filled by the saved imputer, the unseen charge degree `"X"` (row 11) does not crash the encoders, and the duplicate person (rows 14 and 15) gets the same prediction twice (0.490).

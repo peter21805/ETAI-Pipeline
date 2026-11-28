@@ -13,6 +13,7 @@
 | W7–8 | ROC AUC as selection metric, feature selection (VoteSelector), NB, GB, HGB, XGBoost | Gradient boosting (tuned) | ROC AUC 0.726 ± 0.013 (nested CV) |
 | W9 | Option B: 3-class target `score_text`, binary assumptions fixed | XGBoost, no feature selection (3-class) | ROC AUC OvR 0.764 ± 0.009 (nested CV) |
 | W10 | Numeric imputer as a config setting (median / mean / knn / iterative / random_forest); final model saved; `predict.py` | XGBoost (tuned), median imputer | ROC AUC 0.725 ± 0.012 (nested CV) |
+| W12 | `AnomalyScore` step (Isolation Forest / LOF score as a feature), `anomaly` section in the config | XGBoost (tuned), median imputer, no anomaly score (unchanged) | ROC AUC 0.725 ± 0.012 (nested CV) |
 
 Week 2:
 
@@ -191,3 +192,48 @@ python predict.py data/compas_new_people.csv predictions.csv     # predict new p
 ```
 
 `predict.py` cleans the new file with the same rules as the training data, but does not drop duplicates, so every input row gets a prediction (20 rows in, 20 rows out, same order). `predictions.csv` has one row per person with `id`, `probability` (probability of reoffending within two years) and `prediction` (1 if the probability is ≥ 0.5, else 0). With the tuned model, 6 of the 20 new people are predicted to reoffend. The messy rows work as expected: the `"?"` in `priors_count` (row 3) and the missing age (row 7) are filled by the saved imputer, the unseen charge degree `"X"` (row 11) does not crash the encoders, and the duplicate person (rows 14 and 15) gets the same prediction twice (0.490).
+
+
+Week 12:
+
+Changes: new `AnomalyScore` step (`src/preprocessing.py`) that appends one column, `anomaly_score`, saying how unusual each person is compared with the training rows. `method` is `isolation_forest` (the theory's s(x)) or `lof` (Local Outlier Factor, `novelty=True` so new people can be scored). It sits inside the Pipeline right after the preprocessor and before feature selection, so it is re-fitted on the training rows of each fold and selection can keep or drop the score. It is switched on in the new `anomaly` section of `config.yaml` (`method: "none"` by default; `n_neighbors: 20` for LOF, larger than the largest group of 14 identical people). The method is shown in the printout, in `runs.csv` and in the scoreboard. `predict.py` did not change: the saved Pipeline contains the fitted detector, and it still returns 20 rows for `data/compas_new_people.csv`.
+
+### Outliers
+
+**My guess (before running):** going by the theory, I expected the anomaly score to help a little: people with extreme priors counts or juvenile records seem more likely to reoffend, so "how unusual" should carry some signal about reoffending.
+
+**Do the unusual people reoffend more?** Share of people who reoffend among the most unusual ones. "Out-of-fold" means the detector was fitted on the training rows of each fold and scored that fold's validation rows, as in the pipeline:
+
+| Detector | Top 5% (n = 289) | Top 1% (n = 58) | Everyone else (top 5% left out) | Rank correlation with `two_year_recid` |
+|---|---|---|---|---|
+| Isolation Forest | 0.59 | 0.83 | 0.44 | +0.06 |
+| LOF (k = 20) | 0.57 | 0.53 | 0.45 | +0.07 |
+
+The overall rate is 0.45. So yes, the most unusual people reoffend more, and the top 1% of Isolation Forest very clearly (0.83). But it only holds at the very end of the tail: by score decile, the rate is flat at about 0.40–0.49 for the first nine deciles and only rises in the last one (0.56 for Isolation Forest, 0.54 for LOF). The two detectors flag different people. Isolation Forest's top 5% have many priors (median 6 vs 1 for the rest), which is the strongest predictor we already have. LOF's top 5% are young (median 24 vs 32) with few priors (1).
+
+**Runs** (XGBoost, default hyperparameters, tuning off, same 5 folds). Corrected paired t-test of each detector against `none` (test/train ratio 1/4):
+
+| Feature selection | Anomaly | ROC AUC (CV) | Difference vs none | Folds better than none | p-value | Train-validation gap |
+|---|---|---|---|---|---|---|
+| on (min_votes 2) | none | 0.721 ± 0.013 | — | — | — | +0.027 |
+| on (min_votes 2) | isolation_forest | 0.714 ± 0.013 | -0.007 | 1/5 | 0.27 | +0.034 |
+| on (min_votes 2) | lof | 0.715 ± 0.013 | -0.006 | 0/5 | 0.08 | +0.036 |
+| off | none | 0.724 ± 0.017 | — | — | — | +0.034 |
+| off | isolation_forest | 0.720 ± 0.015 | -0.004 | 1/5 | 0.29 | +0.035 |
+| off | lof | 0.719 ± 0.018 | -0.005 | 0/5 | 0.02 | +0.040 |
+
+With selection on, `VoteSelector` kept `anomaly_score` in all 5 folds, with 2 of the 3 votes, together with `age` and `priors_count`. In the final refit on all development rows it was just dropped, which is why the "Features kept" line shows only `age` and `priors_count`. I also ran without feature selection, so the model always sees the score.
+
+**Did it help? No.** The anomaly score is slightly worse than no score in all four comparisons (-0.004 to -0.007 ROC AUC, better than `none` in at most 1 of 5 folds). Most of the differences are not significant; LOF without selection is (p = 0.02). The train-validation gap grows with the score (+0.027 → +0.034/+0.036 with selection), so the model overfits the extra column. I keep `method: "none"`, and the final model stays the tuned XGBoost from week 10.
+
+Why not: the score is computed only from the same features the model already has, so it adds no new information, only a different summary of it. Isolation Forest's high scores mostly mean "many priors", which XGBoost already splits on directly. And the link with reoffending is only in the top few percent (rank correlation +0.06/+0.07): for 90% of the people the score says nothing about the target. A tree model can find rare combinations of age and priors by itself, so a noisy extra column mostly gives it something to overfit. As in section 2 of the lab, the unusual people are real people (often many priors or long juvenile records), not errors, so dropping them would not make sense either.
+
+**Was my guess right? Only half.** The first part was right: the most unusual people do reoffend more (0.59 vs 0.44 for the Isolation Forest top 5%, 0.83 for the top 1%), and Isolation Forest's top people are exactly the ones with many priors. But the score did not help the model, it made it slightly worse. I had not thought about the score being computed from the same columns the model already uses: the people with extreme priors are already easy for XGBoost to find through `priors_count` itself, so the score only repeats that information, for very few people, and adds noise for everyone else.
+
+Commands used:
+
+```
+python main.py      # anomaly.method none / isolation_forest / lof, tuning.enabled: false,
+                    # once with feature_selection.enabled true and once false
+python predict.py data/compas_new_people.csv predictions.csv   # still 20 rows
+```

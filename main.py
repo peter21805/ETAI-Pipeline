@@ -7,7 +7,8 @@ load config -> load and clean data -> drop duplicate rows (training only) -> fea
 and the no-model floor on the same folds
 -> [if tuning is enabled: nested CV of the tuning procedure, then tuning on all development rows]
 -> out-of-fold reports -> refit on all development rows -> save the fitted pipeline (for predict.py)
--> scoreboard + full report
+-> scoreboard -> [if explain is enabled: global and local explanations of the final model]
+-> full report
 """
 
 import os
@@ -28,6 +29,7 @@ from src.evaluate import (build_scorers, cross_validate_pipeline, cv_report, oof
                           fairness_report)
 from src.tuning import tune_pipeline, nested_cross_validate, tuning_report
 from src.results import save_run, save_scores
+from src.explain import explain_global, explain_rows
 
 
 def load_config(path: str = "config.yaml") -> dict:
@@ -179,8 +181,28 @@ def main():
     print(f"\nScoreboard (runs on the same data and metric; best first)\n{board}")
     report += f"\nScoreboard:\n{board}\n"
 
+    # Explanations of the final model: global (permutation importance, SHAP) and for the chosen
+    # people (SHAP and LIME). They explain the probability of class 1, so binary targets only.
+    results_dir = config.get("output", {}).get("results_dir", "results")
+    explain_config = config.get("explain") or {}
+    if explain_config.get("enabled", False):
+        if len(class_names) != 2:
+            print(f"\nExplanations skipped: they need a binary target ({len(class_names)} classes here).")
+        else:
+            print("\nExplaining the final model ...", flush=True)
+            explain_dir = os.path.join(results_dir, f"explain_{run}")
+            explanations = explain_global(pipeline, X_dev, y_dev, cv, config, explain_dir)
+            id_column = config["diagnostics"].get("id_column")
+            if id_column and explain_config.get("ids"):
+                ids = df_clean[id_column].loc[X_dev.index]          # ids not in the development set are skipped
+                rows = X_dev[ids.isin(explain_config["ids"]).to_numpy()]
+                rows.index = ids[rows.index]
+                explanations += explain_rows(pipeline, X_dev, rows, config, explain_dir)
+            print(explanations)
+            report += explanations
+
     shutil.rmtree(cache_dir, ignore_errors=True)
-    path = save_run(config.get("output", {}).get("results_dir", "results"), run, config, report)
+    path = save_run(results_dir, run, config, report)
     print(f"\n{refit}\nSaved model (for predict.py): {model_path}\nFull report (per-fold tables, tuning, confusion matrix, fairness): {path}")
 
 

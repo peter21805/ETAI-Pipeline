@@ -13,7 +13,8 @@
 | W7–8 | ROC AUC as selection metric, feature selection (VoteSelector), NB, GB, HGB, XGBoost | Gradient boosting (tuned) | ROC AUC 0.726 ± 0.013 (nested CV) |
 | W9 | Option B: 3-class target `score_text`, binary assumptions fixed | XGBoost, no feature selection (3-class) | ROC AUC OvR 0.764 ± 0.009 (nested CV) |
 | W10 | Numeric imputer as a config setting (median / mean / knn / iterative / random_forest); final model saved; `predict.py` | XGBoost (tuned), median imputer | ROC AUC 0.725 ± 0.012 (nested CV) |
-| W12 | `AnomalyScore` step (Isolation Forest / LOF score as a feature), `anomaly` section in the config | XGBoost (tuned), median imputer, no anomaly score (unchanged) | ROC AUC 0.725 ± 0.012 (nested CV) |
+| W11 | `AnomalyScore` step (Isolation Forest / LOF score as a feature), `anomaly` section in the config | XGBoost (tuned), median imputer, no anomaly score (unchanged) | ROC AUC 0.725 ± 0.012 (nested CV) |
+| W12 | `src/explain.py`: permutation importance, SHAP and LIME for the final model; `explain` section in the config | XGBoost (tuned), median imputer (unchanged) | ROC AUC 0.725 ± 0.012 (nested CV) |
 
 Week 2:
 
@@ -194,7 +195,7 @@ python predict.py data/compas_new_people.csv predictions.csv     # predict new p
 `predict.py` cleans the new file with the same rules as the training data, but does not drop duplicates, so every input row gets a prediction (20 rows in, 20 rows out, same order). `predictions.csv` has one row per person with `id`, `probability` (probability of reoffending within two years) and `prediction` (1 if the probability is ≥ 0.5, else 0). With the tuned model, 6 of the 20 new people are predicted to reoffend. The messy rows work as expected: the `"?"` in `priors_count` (row 3) and the missing age (row 7) are filled by the saved imputer, the unseen charge degree `"X"` (row 11) does not crash the encoders, and the duplicate person (rows 14 and 15) gets the same prediction twice (0.490).
 
 
-Week 12:
+Week 11:
 
 Changes: new `AnomalyScore` step (`src/preprocessing.py`) that appends one column, `anomaly_score`, saying how unusual each person is compared with the training rows. `method` is `isolation_forest` (the theory's s(x)) or `lof` (Local Outlier Factor, `novelty=True` so new people can be scored). It sits inside the Pipeline right after the preprocessor and before feature selection, so it is re-fitted on the training rows of each fold and selection can keep or drop the score. It is switched on in the new `anomaly` section of `config.yaml` (`method: "none"` by default; `n_neighbors: 20` for LOF, larger than the largest group of 14 identical people). The method is shown in the printout, in `runs.csv` and in the scoreboard. `predict.py` did not change: the saved Pipeline contains the fitted detector, and it still returns 20 rows for `data/compas_new_people.csv`.
 
@@ -237,3 +238,52 @@ python main.py      # anomaly.method none / isolation_forest / lof, tuning.enabl
                     # once with feature_selection.enabled true and once false
 python predict.py data/compas_new_people.csv predictions.csv   # still 20 rows
 ```
+
+
+Week 12:
+
+Changes: new `src/explain.py` with global and local explanations of the final model: permutation importance (drop in ROC AUC when one original column is shuffled, on the validation rows of each fold, so it is not measuring what the model memorised), SHAP (TreeExplainer, in probability units, base value = average over 100 background rows) and LIME (a weighted linear model around one person, in the original columns). `main.py` calls `explain_global` and `explain_rows` after the final refit when the new `explain` section of `config.yaml` is enabled, adds the results to the report and saves every plot in `results/explain_<run>/`. The explanations are for the probability of class 1, so `main.py` skips them for a target with more than 2 classes (`config_multiclass.yaml` has no `explain` section). `shap`, `lime` and `matplotlib` were added to `requirements.txt`. `predict.py` did not change and still gives the same 20 predictions (6 reoffend).
+
+### Explanations
+
+Final model: the tuned XGBoost (nested CV ROC AUC 0.725 ± 0.012, the same as weeks 10 and 11). Tuning chose `min_votes = 1`, but in the final refit `VoteSelector` keeps only `age` and `priors_count`, so the model receives **only those 2 features**. Permutation importance and LIME still list all 10 original columns (the dropped ones at about 0); SHAP can only show the 2 the model sees.
+
+**The 3 most important features**
+
+| Rank | Permutation importance (drop in ROC AUC, mean ± std over 5 folds) | mean \|SHAP\| (change in probability, 1000 rows) |
+|---|---|---|
+| 1 | `priors_count` 0.158 ± 0.011 | `priors_count` 0.144 |
+| 2 | `age` 0.066 ± 0.029 | `age` 0.102 |
+| 3 | `age_cat` 0.007 ± 0.006 | — (the model only receives 2 features) |
+| rest | 0.000 for the other 7 columns | — |
+
+![Both rankings](images/week12/rankings.png)
+
+**Same order? Yes for the top 2, and there is no SHAP number 3.** Both methods put `priors_count` first and `age` second. The difference is in the size of the gap: by permutation importance `priors_count` is 2.4× as important as `age`, by SHAP only 1.4×. They answer different questions. SHAP measures how much a feature *moves the predictions*, and `age` moves them a lot for the youngest people (up to +0.49 in the beeswarm). Permutation importance measures how much the feature helps the model *rank people correctly* on unseen rows, and `age`'s value there also varies a lot between folds (± 0.029), so 0.066 is not precise. `age_cat` gets a small permutation importance even though the final model never sees it: permutation importance refits the whole pipeline in each fold, and with `min_votes = 1` the selection in some folds also kept `age_cat`. Its 0.007 ± 0.006 is within noise of 0.
+
+To get a real top 3, I also ran the pipeline with **feature selection off** (default hyperparameters, tuning off; ROC AUC 0.724 ± 0.017 vs 0.721 ± 0.013 with selection, the same within noise). Then both methods agree on the same top 3, in the same order: `priors_count` (0.146 / 0.140), `age` (0.046 / 0.062) and `age_cat` (0.018 / 0.055). The two age columns show the "correlated features share the credit" trap: by permutation, `age_cat` is worth less than half of `age`, because when one is shuffled the model still has the other. SHAP splits the credit for "young" between them almost evenly (0.062 vs 0.055). For person 9783 it even gives more of it to `age_cat` (+0.103) than to `age` (+0.044). So without selection the model spreads "age" over two columns, and with selection it uses just one, with the same score.
+
+**Directions** (beeswarm): more priors always raise the probability (no priors about −0.17, many priors up to +0.48), and being older always lowers it (the youngest people up to +0.49, the oldest down to −0.25). Both make sense and match what we saw in earlier weeks.
+
+![SHAP beeswarm](images/week12/shap_beeswarm.png)
+
+**Two people in plain words**
+
+*Person 9783, high probability (0.75).* A 23-year-old (sex: Male) with 6 prior offences, charged with a felony (reoffended within two years).
+- **SHAP:** the average person has a probability of 0.46. The 6 priors raise it by 0.19 and the age (23) by 0.10, which gives 0.75. Nothing else is used.
+- **LIME:** "more than 4 priors" +0.37 and "25 or younger" +0.23. The other three rules are about 0 (±0.02).
+- **Do they agree?** Yes: the same two reasons, in the same order and direction. LIME's weights are about twice as large because LIME compares this person with fake people who *don't* satisfy the rule (people with 4 or fewer priors, people over 25), not with the average person as SHAP does.
+- **Trust LIME?** Mostly. Its fidelity R² is 0.74, so its linear model describes the pipeline well around this person. But its own prediction (0.88) is 0.13 above the real probability (0.75), so the sizes of the weights are rough. The reasons are reliable.
+
+*Person 2656, low probability (0.19).* A 58-year-old (sex: Male) with 1 prior offence, charged with a felony (did not reoffend).
+- **SHAP:** from the average 0.46, the age (58) lowers the probability by 0.17 and having only 1 prior by 0.10, which gives 0.19.
+- **LIME:** "older than 42" −0.19 and "1–2 priors" −0.16. The rest is about 0.
+- **Do they agree?** Yes: the same two reasons, in the same direction. Here the weights are also of similar size.
+- **Trust LIME?** No. Its fidelity R² is only 0.26 (below 0.3), so its linear model is a poor fit around this person, even though its prediction (0.20) happens to be close to the real one. I would explain this prediction with SHAP, which is exact for tree models, and use LIME only as a sanity check that the reasons look the same.
+
+![Person 9783](images/week12/person_9783.png)
+![Person 2656](images/week12/person_2656.png)
+
+**Summary.** The final model is easy to explain because it only uses 2 features: more priors raise the risk and being older lowers it. SHAP and LIME agree on both people. LIME is only trustworthy for the high-probability person. The run without feature selection, which sees all 10 features, scores the same and adds `age_cat` as a third feature, but that is the same information as `age`. Race is not a feature, but as in the fairness section of weeks 7–8, `age` and `priors_count` can carry it, so the fact that the model only uses those two does not make it fair by itself.
+
+
